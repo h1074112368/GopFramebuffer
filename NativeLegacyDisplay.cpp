@@ -419,6 +419,11 @@ static inline bool nativeBgra(uint32_t format,uint32_t planes) {
 // 64-bit RGBA half float ('RGhA', one plane): iPadOS 27's render server picks it for this panel's framebuffer once a Metal device renders
 // (every Metal frame was refused while only BGRA was taken). The copy converts it to the scanout's BGRA (convertHalfRows below).
 static inline bool nativeHalf(uint32_t format,uint32_t planes) {return format==0x52476841 && !planes;}
+// 64-bit wide-gamut XR10 ('&w4a', one plane): macOS 27's render server picks it for this display's framebuffer when its Metal device
+// draws XR10: four 16-bit lanes like BGRA10_XR ([B<<6, G<<6, R<<6, A<<6], 10 bits in each lane's MSBs, linear extended range). The copy
+// converts it to the scanout's BGRA8 (convertWideRows / the scaled blit's mode 2 below); nativeScanoutFormat stays the formats the
+// multi-layer path takes.
+static inline bool nativeWide(uint32_t format,uint32_t planes) {return format==0x26773461u && planes<=1;}
 static inline bool nativeScanoutFormat(uint32_t format,uint32_t planes) {return nativeBgra(format,planes) || nativeHalf(format,planes);}
 static inline bool nativeYuvPlaneBindingsPresent() {
     return &native_legacy_surface_plane_offset && &native_legacy_surface_plane_stride &&
@@ -540,6 +545,49 @@ static bool convertHalfRows(volatile void *dst,uint64_t dstLength,uint64_t dstSt
             const uint32_t r=uint32_t(p)&0xffff,g=uint32_t(p>>16)&0xffff,b=uint32_t(p>>32)&0xffff;
             const uint32_t rv=(r&0x8000)?0:table[r],gv=(g&0x8000)?0:table[g],bv=(b&0x8000)?0:table[b];
             out[x]=0xff000000u|(rv<<16)|(gv<<8)|bv;
+        }
+    }
+    return true;
+}
+// Positive half bits (0..1) of num/den, num<=den, in integer arithmetic (the kernel keeps its FP registers).
+static uint16_t linearRatioToHalf(uint32_t num,uint32_t den) {
+    if(!num)return 0;
+    if(num>=den)return 0x3c00;
+    uint64_t x=num;int k=0;
+    while(x<den){x<<=1;++k;}
+    const uint64_t r=x-den;
+    const uint32_t mant=(uint32_t)((r*1024+den/2)/den);
+    return (uint16_t)(((uint32_t)(15-k)<<10)|(mant&0x3ffu));
+}
+// One byte per raw10 value of a '&w4a' (BGRA10_XR) lane: the linear value (raw - 384) / 510 encoded to 8 bits as half-float frames are
+// (through halfTable, so fb-half=2 keeps values already encoded).
+static uint8_t *wideTable() {
+    static uint8_t *table;
+    if(table)return table;
+    const uint8_t *half=halfTable();
+    if(!half)return nullptr;
+    uint8_t *made=static_cast<uint8_t *>(IOMalloc(1024));
+    if(!made)return nullptr;
+    for(unsigned raw=0;raw<1024;++raw) {
+        const uint16_t h=raw<=384?0u:raw>=894?0x3c00u:linearRatioToHalf(raw-384u,510u);
+        made[raw]=half[h];
+    }
+    if(!__sync_bool_compare_and_swap(&table,(uint8_t *)nullptr,made))IOFree(made,1024);
+    return table;
+}
+// Rows of '&w4a' (BGRA10_XR) pixels to the scanout's BGRA rows (alpha opaque). Returns false when the table cannot be made or a row runs past either end.
+static bool convertWideRows(volatile void *dst,uint64_t dstLength,uint64_t dstStride,const void *src,uint64_t srcLength,uint64_t srcStride,
+                            uint32_t width,uint32_t height) {
+    const uint8_t *table=wideTable();
+    if(!table || dstStride<uint64_t(width)*4 || srcStride<uint64_t(width)*8 || !height ||
+       dstStride*(height-1)+uint64_t(width)*4>dstLength || srcStride*(height-1)+uint64_t(width)*8>srcLength)return false;
+    for(uint32_t y=0;y<height;++y) {
+        const uint64_t *in=reinterpret_cast<const uint64_t *>(static_cast<const uint8_t *>(src)+srcStride*y);
+        volatile uint32_t *out=reinterpret_cast<volatile uint32_t *>(static_cast<volatile uint8_t *>(dst)+dstStride*y);
+        for(uint32_t x=0;x<width;++x) {
+            const uint64_t p=in[x];
+            const uint32_t b=(uint32_t)(p&0xffffU)>>6, g=(uint32_t)((p>>16)&0xffffU)>>6, r=(uint32_t)((p>>32)&0xffffU)>>6;
+            out[x]=0xff000000u|((uint32_t)table[r]<<16)|((uint32_t)table[g]<<8)|(uint32_t)table[b];
         }
     }
     return true;
@@ -4937,12 +4985,13 @@ public:
         const uint64_t surfW=native_legacy_surface_width(surface),surfH=native_legacy_surface_height(surface);
         const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
         const bool half=nativeHalf(format,planes);
-        const uint32_t bpp=half?8u:4u;
+        const bool wide=nativeWide(format,planes);
+        const uint32_t bpp=(half||wide)?8u:4u;
         uint64_t length=(uint64_t)width*height*4;
         uint64_t sourceStride=native_legacy_surface_stride(surface);
         uint64_t allocation=native_legacy_surface_allocation(surface);
         if(!memory || !memory->metaCast("IOMemoryDescriptor") ||
-           !nativeScanoutFormat(format,planes) ||
+           (!nativeScanoutFormat(format,planes) && !wide) ||
            !native_legacy_rect_in_bounds(srcRect,surfW,surfH) ||
            !native_legacy_rect_in_bounds(dstRect,width,height) ||
            !native_legacy_surface_bounds_bpp(srcRect[0]+srcRect[2],srcRect[1]+srcRect[3],bpp,sourceStride,allocation,memory->getLength()) ||
@@ -4973,7 +5022,7 @@ public:
                 }
             }
         }
-        if(nativeFull && directOn && !half && !gpuBypass && latchRequest)stat(5);
+        if(nativeFull && directOn && !half && !wide && !gpuBypass && latchRequest)stat(5);
         if(phase1) {
             Phase1Write update;
             if(obsGet(5)!=sourceStride) {
@@ -4982,7 +5031,7 @@ public:
             }
             obsSet(6,format);obsSet(7,planes);
         }
-        if(!ml && nativeFull && directOn && !half && !gpuBypass && !latchRequest) {
+        if(!ml && nativeFull && directOn && !half && !wide && !gpuBypass && !latchRequest) {
             const int slot=directSlot(surface,memory);
             if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr,&pendingE1)) {transferred=true;return;}
             if(slot>=0) {
@@ -5037,7 +5086,7 @@ public:
         const bool bypassThisFrame=gpuBypass;
         gpuBypass=false;
         gpuPrevShadowValid=shadowValid;
-        if(nativeFull && !bypassThisFrame && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
+        if(nativeFull && !wide && !bypassThisFrame && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
             // The GPU writes the scanout memory behind the CPU's back: prior shadow state was
             // saved above so an undelivered withdrawal can restore it safely (m2).
             native_legacy_swap_stage(1);countFormat(half?7:6);
@@ -5067,7 +5116,7 @@ public:
                 reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
                 bootMapping->getLength(),video.v_rowBytes,width,height,
                 reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,
-                srcRect,dstRect,half?1:0,half?halfTable():nullptr,0xff000000U);
+                srcRect,dstRect,half?1:(wide?2:0),half?halfTable():(wide?wideTable():nullptr),0xff000000U);
             if(!blitted) {
                 OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
             }
@@ -5089,6 +5138,21 @@ public:
             {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}
             shadowValid=false;OSSafeReleaseNULL(source);transferred=true;countFormat(9);
             obsPath(5);
+            native_legacy_transfer_observed(kIOReturnSuccess,request,length);
+            finishTransfer(request,false,mach_absolute_time());
+            return;
+        }
+        if(wide) {
+            if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+            uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
+            if(!convertWideRows(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,
+                reinterpret_cast<const void *>(source->getVirtualAddress()),source->getLength(),sourceStride,width,height)) {
+                OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+            }
+            __asm__ volatile("dsb sy" ::: "memory");
+            {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}
+            shadowValid=false;OSSafeReleaseNULL(source);transferred=true;countFormat(8);
+            obsPath(4);
             native_legacy_transfer_observed(kIOReturnSuccess,request,length);
             finishTransfer(request,false,mach_absolute_time());
             return;
@@ -5806,9 +5870,9 @@ public:
                     IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
                     const uint64_t surfW=native_legacy_surface_width(surface),surfH=native_legacy_surface_height(surface);
                     const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
-                    const uint32_t bpp=nativeHalf(format,planes)?8u:4u;
+                    const uint32_t bpp=(nativeHalf(format,planes)||nativeWide(format,planes))?8u:4u;
                     if(native_legacy_rect_in_bounds(srcRect,surfW,surfH) &&
-                       nativeScanoutFormat(format,planes) &&
+                       (nativeScanoutFormat(format,planes)||nativeWide(format,planes)) &&
                        memory && memory->metaCast("IOMemoryDescriptor") &&
                        native_legacy_surface_bounds_bpp(srcRect[0]+srcRect[2],srcRect[1]+srcRect[3],bpp,
                            native_legacy_surface_stride(surface),
@@ -5816,7 +5880,7 @@ public:
                         reason=0;accepted=true;
                         countFormat(nativeHalf(format,planes)?2:format==0x26424741?1:0);
                     } else {
-                        if(!nativeScanoutFormat(format,planes)) {countFormat(3);native_legacy_formats[4]=format;}
+                        if(!nativeScanoutFormat(format,planes) && !nativeWide(format,planes)) {countFormat(3);native_legacy_formats[4]=format;}
                         native_legacy_surface_rejected(surfW,surfH,format,planes,native_legacy_surface_stride(surface),
                             native_legacy_surface_allocation(surface),memory?memory->getLength():0);
                     }

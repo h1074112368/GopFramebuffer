@@ -146,6 +146,7 @@ static uint32_t native_legacy_surface_planes(OSObject *o) { return static_cast<F
 
 static inline bool nativeBgra(uint32_t f, uint32_t p) { return (f == 0x42475241U && !p) || (f == 0x26424741U && p <= 1); }
 static inline bool nativeHalf(uint32_t f, uint32_t p) { return f == 0x52476841U && !p; }
+static inline bool nativeWide(uint32_t f, uint32_t p) { return f == 0x26773461U && p <= 1; }
 static inline bool nativeScanoutFormat(uint32_t f, uint32_t p) { return nativeBgra(f, p) || nativeHalf(f, p); }
 
 static uint32_t native_legacy_formats[10];
@@ -211,6 +212,9 @@ static bool native_legacy_gpu_offer(void *, IOMemoryDescriptor *, uint64_t, uint
 static void noteSurface(OSObject *, IOMemoryDescriptor *) {}
 static uint8_t gHalfLut[32768];
 static uint8_t *halfTable() { return gHalfLut; }
+static uint8_t gWideLut[1024];
+static uint8_t *wideTable() { return gWideLut; }
+static bool convertWideRows(volatile void *, uint64_t, uint64_t, const void *, uint64_t, uint64_t, uint32_t, uint32_t) { return true; }
 static void *IOMallocAligned(size_t, size_t) { return nullptr; }
 static bool convertHalfRows(volatile void *, uint64_t, uint64_t, const void *, uint64_t, uint64_t, uint32_t, uint32_t) { return true; }
 static void sampleSurfaceDigest(IOMemoryDescriptor *, uint64_t, uint32_t, uint32_t, uint64_t *, uint32_t *, bool *, bool *) {}

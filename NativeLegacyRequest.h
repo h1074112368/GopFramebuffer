@@ -256,7 +256,7 @@ static inline void native_legacy_clear_margins(uintptr_t dst,
 
 // Scaled/letterboxed single-layer blit (srcRect -> dstRect) using center-sampled
 // 32.32 fixed-point DDA and strictly 32-bit aligned scalar device stores.
-// isHalf=0 copies 32-bit BGRA/'&BGA'; isHalf=1 converts 64-bit 'RGhA' via halfLut.
+// isHalf=0 copies 32-bit BGRA/'&BGA'; isHalf=1 converts 64-bit 'RGhA' via halfLut; isHalf=2 converts 64-bit '&w4a' (BGRA10_XR) via a 1024-entry raw10 table.
 static inline int native_legacy_blit_scaled(volatile void *destination,
     uint64_t destinationBytes, uint64_t destinationStride,
     uint32_t displayW, uint32_t displayH,
@@ -285,6 +285,14 @@ static inline int native_legacy_blit_scaled(volatile void *destination,
                 uint32_t value;
                 __builtin_memcpy(&value,in+(uint64_t)sx*4,4);
                 out[dx]=value;
+            }
+        } else if (isHalf==2) {
+            for (uint32_t dx=0;dx<dstW;++dx,accX+=stepX) {
+                const uint32_t sx=(uint32_t)(accX>>32);
+                uint64_t p;
+                __builtin_memcpy(&p,in+(uint64_t)sx*8,8);
+                const uint32_t b=(uint32_t)(p&0xffffU)>>6, g=(uint32_t)((p>>16)&0xffffU)>>6, r=(uint32_t)((p>>32)&0xffffU)>>6;
+                out[dx]=0xff000000U|((uint32_t)halfLut[r]<<16)|((uint32_t)halfLut[g]<<8)|(uint32_t)halfLut[b];
             }
         } else {
             for (uint32_t dx=0;dx<dstW;++dx,accX+=stepX) {
