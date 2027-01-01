@@ -5887,12 +5887,20 @@ public:
                     const uint64_t surfW=native_legacy_surface_width(surface),surfH=native_legacy_surface_height(surface);
                     const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
                     const uint32_t bpp=(nativeHalf(format,planes)||nativeWide(format,planes))?8u:4u;
-                    if(native_legacy_rect_in_bounds(srcRect,surfW,surfH) &&
-                       (nativeScanoutFormat(format,planes)||nativeWide(format,planes)) &&
-                       memory && memory->metaCast("IOMemoryDescriptor") &&
-                       native_legacy_surface_bounds_bpp(srcRect[0]+srcRect[2],srcRect[1]+srcRect[3],bpp,
-                           native_legacy_surface_stride(surface),
-                           native_legacy_surface_allocation(surface),memory->getLength())) {
+                    // A wide '&w4a' surface is a lossless-compressed cached block: IOSurface's row bytes are not a linear
+                    // pitch, and the display presents the host's device texture (PRESENT_SURFACE) rather than reading the pages;
+                    // bound it by its allocation (one 64-bit pixel a pixel) and the descriptor's length.
+                    const bool scanoutOk=nativeScanoutFormat(format,planes);
+                    const bool wideOk=nativeWide(format,planes) && memory && memory->metaCast("IOMemoryDescriptor") &&
+                        native_legacy_surface_allocation(surface)>=(uint64_t)surfW*surfH*8u &&
+                        memory->getLength()>=native_legacy_surface_allocation(surface);
+                    const bool layoutOk=scanoutOk ?
+                        (memory && memory->metaCast("IOMemoryDescriptor") &&
+                         native_legacy_surface_bounds_bpp(srcRect[0]+srcRect[2],srcRect[1]+srcRect[3],bpp,
+                             native_legacy_surface_stride(surface),
+                             native_legacy_surface_allocation(surface),memory->getLength())) :
+                        wideOk;
+                    if(native_legacy_rect_in_bounds(srcRect,surfW,surfH) && layoutOk) {
                         reason=0;accepted=true;
                         countFormat(nativeHalf(format,planes)?2:format==0x26424741?1:0);
                     } else {

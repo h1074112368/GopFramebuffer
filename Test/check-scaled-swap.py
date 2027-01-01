@@ -488,6 +488,34 @@ int main() {
         assert(!d.validateSwap(&badReq) && !gC.lastAccepted && gC.lastReason == 4 && gC.surfRejectedCalls == 1);
     }
 
+    /* === 3b. Wide '&w4a' (BGRA10_XR lossless): bound by allocation, not by IOSurface row bytes === */
+    {
+        const uint32_t sw = 2048, sh = 1536;
+        const uint64_t st = 2048; /* lossless-compressed row bytes: not a linear pitch */
+        const uint64_t alloc = 0x1810000ULL; /* >= sw * sh * 8 */
+        std::vector<unsigned char> buf(size_t(alloc), 0);
+        IOMemoryDescriptor mem(buf.data(), buf.size());
+        FakeSurface surf(&mem, sw, sh, st, alloc, 0x26773461U, 1);
+        const uint32_t srcR[4] = {0, 0, sw, sh}, dstR[4] = {100, 200, 2848, 1632};
+        auto req = makeReq(&surf, dispW, dispH, srcR, dstR);
+        gC = {};
+        assert(d.validateSwap(&req) && gC.lastAccepted && gC.lastReason == 0);
+
+        /* Allocation smaller than one 64-bit pixel per pixel: MUST reject. */
+        FakeSurface surfSmall(&mem, sw, sh, st, uint64_t(sw) * sh * 8 - 1, 0x26773461U, 1);
+        auto badSmall = makeReq(&surfSmall, dispW, dispH, srcR, dstR);
+        gC = {};
+        assert(!d.validateSwap(&badSmall) && !gC.lastAccepted && gC.lastReason == 4 && gC.surfRejectedCalls == 1);
+
+        /* Allocation fits, but the descriptor is shorter than the surface: MUST reject. */
+        std::vector<unsigned char> shortBuf(size_t(uint64_t(sw) * sh * 8), 0);
+        IOMemoryDescriptor memShort(shortBuf.data(), shortBuf.size());
+        FakeSurface surfShort(&memShort, sw, sh, st, alloc, 0x26773461U, 1);
+        auto badShort = makeReq(&surfShort, dispW, dispH, srcR, dstR);
+        gC = {};
+        assert(!d.validateSwap(&badShort) && !gC.lastAccepted && gC.lastReason == 4 && gC.surfRejectedCalls == 1);
+    }
+
     /* === 4. Validation rejections: OOB/overflow/zero/options/dims/multi-layer/non-black/format === */
     {
         const uint32_t sw = 1920, sh = 1080;
