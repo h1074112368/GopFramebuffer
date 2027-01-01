@@ -209,6 +209,8 @@ static void native_legacy_transfer_observed(IOReturn st, const void *, uint64_t 
 static bool native_legacy_gpu_offer(void *, IOMemoryDescriptor *, uint64_t, uint32_t, uint32_t, uint32_t) {
     ++gC.gpuOfferCalls; return false;
 }
+static bool native_openvmm_rgfx_present_surface(OSObject *) { return false; }
+static void IOLog(const char *, ...) {}
 static void noteSurface(OSObject *, IOMemoryDescriptor *) {}
 static uint8_t gHalfLut[32768];
 static uint8_t *halfTable() { return gHalfLut; }

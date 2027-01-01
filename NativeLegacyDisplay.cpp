@@ -62,6 +62,9 @@ extern "C" void native_legacy_retirement_observed(IOService *);
 // client reports the GPU copy done (native_legacy_gpu_complete). A refused offer or a failed copy uses the CPU copy below and is counted.
 // format: NGP_BGRX8888, or for a half-float surface NGP_RGBA16F_LINEAR / NGP_RGBA16F_ENCODED (the client converts it on the GPU).
 extern "C" bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);
+// The reims display core (drivers/OpenVmmRgfx): the host shows the device texture it made over the surface (PRESENT_SURFACE)
+// instead of the guest pages, which a lossless-compressed cached surface does not hold. Defined in OpenVmmRgfx.cpp.
+extern "C" bool native_openvmm_rgfx_present_surface(OSObject *surface);
 extern "C" bool native_gop_gpu_withdraw(IOService *presenter,void *display) __attribute__((weak_import));
 // Optional board GPU DCVS demand hint when a direct-scanout swap enters a producer fence wait.
 extern "C" void sheng_gpu_note_display_wait(void) __attribute__((weak_import));
@@ -4990,6 +4993,19 @@ public:
         uint64_t length=(uint64_t)width*height*4;
         uint64_t sourceStride=native_legacy_surface_stride(surface);
         uint64_t allocation=native_legacy_surface_allocation(surface);
+        // Wide-gamut ('&w4a') frames: let the host show the device texture it made over the surface (PRESENT_SURFACE) instead of
+        // copying guest pages. macOS 27's render server uses a lossless-compressed cached surface whose pixels stay in the host's
+        // device cache; the host shows the presented surface at its refresh and scales it itself.
+        if(wide && native_openvmm_rgfx_present_surface(surface)) {
+            static char presentLogged;
+            if(!__atomic_exchange_n(&presentLogged,1,__ATOMIC_RELAXED))
+                IOLog("NativeLegacyDisplay: presenting %ux%u '&w4a' surfaces on the reims display\n",width,height);
+            (void)native_legacy_prepare_scanout();
+            shadowValid=false;transferred=true;countFormat(8);obsPath(4);
+            native_legacy_transfer_observed(kIOReturnSuccess,request,length);
+            finishTransfer(request,false,mach_absolute_time());
+            return;
+        }
         if(!memory || !memory->metaCast("IOMemoryDescriptor") ||
            (!nativeScanoutFormat(format,planes) && !wide) ||
            !native_legacy_rect_in_bounds(srcRect,surfW,surfH) ||
